@@ -151,6 +151,8 @@ struct eventqent {
 };
 
 static int displayconnects = 1;
+/*! \brief Default cap on a TCP session's pending events, 0 = no cap (Voicenter VC-08) */
+static unsigned int maxpendingevents = 0;
 static int allowmultiplelogin = 1;
 static int timestampevents;
 static int httptimeout = 60;
@@ -301,6 +303,13 @@ struct mansession_session {
 	int alert_pipe[2]; /*!< Pipe for alerting this session */
 	AST_VECTOR(, struct eventqent *) pending_events; /*!< Queue of pending events to send */
 	ast_mutex_t pending_events_lock; /*!< Lock for pending events queue */
+	/*!
+	 * Cap on pending_events, 0 = no cap. Set at login, TCP sessions only.
+	 * This and the two flags below are protected by pending_events_lock.
+	 */
+	unsigned int max_pending_events;
+	int pending_events_warned; /*!< Warned at half the cap; re-armed once the reader drains */
+	int pending_events_overflow; /*!< Hit the cap; the session is being disconnected */
 	AST_LIST_HEAD_NOLOCK(mansession_datastores, ast_datastore) datastores; /*!< Data stores on the session */
 	AST_LIST_ENTRY(mansession_session) list;
 };
@@ -340,6 +349,7 @@ struct ast_manager_user {
 	int readperm;			/*!< Authorization for reading */
 	int writeperm;			/*!< Authorization for writing */
 	int writetimeout;		/*!< Per user Timeout for ast_carefulwrite() */
+	unsigned int maxpendingevents;	/*!< Per user cap on pending events, 0 = no cap */
 	int displayconnects;		/*!< XXX unused */
 	int allowmultiplelogin; /*!< Per user option*/
 	int keep;			/*!< mark entries created on a reload */
@@ -900,6 +910,75 @@ static void session_notify(struct mansession_session *session)
 		}
 		ast_mutex_unlock(&session->http_thread_lock);
 	}
+}
+
+/*!
+ * \internal
+ * \brief Enforce the session's maxpendingevents cap (Voicenter VC-08).
+ *
+ * Called with pending_events_lock held, right after an event was queued.
+ *
+ * The session's reader steals the whole queue at once, so the queue only
+ * grows while the reader is busy or blocked: a client that reads slower
+ * than events arrive, or a session thread stuck elsewhere. Nothing else
+ * bounds that growth, so one slow consumer can take Asterisk's memory.
+ *
+ * Warn once when the queue reaches half the cap. At the cap, mark the
+ * session and wake it, so it leaves through the normal teardown, exactly
+ * like "manager kick session". Events are never dropped silently from a
+ * session that stays connected: a client that is disconnected knows to
+ * resync (CoreShowChannels, QueueStatus), while a gap it cannot see is
+ * the "missing events" symptom.
+ */
+static void pending_events_check_cap(struct mansession_session *session, size_t depth)
+{
+	unsigned int max = session->max_pending_events;
+
+	if (depth >= max) {
+		session->pending_events_overflow = 1;
+		ast_log(LOG_WARNING, "Manager '%s' from %s has %zu pending events, the maxpendingevents limit (%u): disconnecting it\n",
+			session->username, ast_sockaddr_stringify_addr(&session->addr), depth, max);
+		session_notify(session);
+	} else if (!session->pending_events_warned && depth >= (max + 1) / 2) {
+		session->pending_events_warned = 1;
+		ast_log(LOG_WARNING, "Manager '%s' from %s has %zu pending events, half of maxpendingevents (%u)\n",
+			session->username, ast_sockaddr_stringify_addr(&session->addr), depth, max);
+	}
+}
+
+/*!
+ * \internal
+ * \brief Take every pending event off the session's queue.
+ *
+ * Re-arms the half-cap warning once the reader keeps up again (it found
+ * the queue below a quarter of the cap).
+ */
+static struct eventqent **pending_events_steal(struct mansession_session *session, size_t *count)
+{
+	struct eventqent **events;
+
+	/* To reduce contention we lock only long enough to steal the events */
+	ast_mutex_lock(&session->pending_events_lock);
+	*count = AST_VECTOR_SIZE(&session->pending_events);
+	events = AST_VECTOR_STEAL_ELEMENTS(&session->pending_events);
+	if (session->pending_events_warned && *count < session->max_pending_events / 4) {
+		session->pending_events_warned = 0;
+	}
+	ast_mutex_unlock(&session->pending_events_lock);
+
+	return events;
+}
+
+/*! \internal \brief Whether the session hit its maxpendingevents cap. */
+static int pending_events_overflowed(struct mansession_session *session)
+{
+	int res;
+
+	ast_mutex_lock(&session->pending_events_lock);
+	res = session->pending_events_overflow;
+	ast_mutex_unlock(&session->pending_events_lock);
+
+	return res;
 }
 
 static void session_destructor(void *obj)
@@ -1463,8 +1542,8 @@ static char *handle_showmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli
 	struct ao2_container *sessions;
 	struct mansession_session *session;
 	time_t now = time(NULL);
-#define HSMCONN_FORMAT1 "  %-15.15s  %-55.55s  %-10.10s  %-10.10s  %-8.8s  %-8.8s  %-10.10s  %-10.10s\n"
-#define HSMCONN_FORMAT2 "  %-15.15s  %-55.55s  %-10d  %-10d  %-8d  %-8d  %-10.10d  %-10.10d\n"
+#define HSMCONN_FORMAT1 "  %-15.15s  %-55.55s  %-10.10s  %-10.10s  %-8.8s  %-8.8s  %-10.10s  %-10.10s  %-8.8s\n"
+#define HSMCONN_FORMAT2 "  %-15.15s  %-55.55s  %-10d  %-10d  %-8d  %-8d  %-10.10d  %-10.10d  %-8zu\n"
 	int count = 0;
 	struct ao2_iterator i;
 
@@ -1480,14 +1559,19 @@ static char *handle_showmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli
 		return NULL;
 	}
 
-	ast_cli(a->fd, HSMCONN_FORMAT1, "Username", "IP Address", "Start", "Elapsed", "FileDes", "HttpCnt", "ReadPerms", "WritePerms");
+	ast_cli(a->fd, HSMCONN_FORMAT1, "Username", "IP Address", "Start", "Elapsed", "FileDes", "HttpCnt", "ReadPerms", "WritePerms", "Queued");
 
 	sessions = ao2_global_obj_ref(mgr_sessions);
 	if (sessions) {
 		i = ao2_iterator_init(sessions, 0);
 		ao2_ref(sessions, -1);
 		while ((session = ao2_iterator_next(&i))) {
+			size_t queued;
+
 			ao2_lock(session);
+			ast_mutex_lock(&session->pending_events_lock);
+			queued = AST_VECTOR_SIZE(&session->pending_events);
+			ast_mutex_unlock(&session->pending_events_lock);
 			ast_cli(a->fd, HSMCONN_FORMAT2, session->username,
 				ast_sockaddr_stringify_addr(&session->addr),
 				(int) (session->sessionstart),
@@ -1495,7 +1579,8 @@ static char *handle_showmanconn(struct ast_cli_entry *e, int cmd, struct ast_cli
 				session->stream ? ast_iostream_get_fd(session->stream) : -1,
 				session->inuse,
 				session->readperm,
-				session->writeperm);
+				session->writeperm,
+				queued);
 			count++;
 			ao2_unlock(session);
 			unref_mansession(session);
@@ -2339,6 +2424,10 @@ static int authenticate(struct mansession *s, const struct message *m)
 	s->session->readperm = user->readperm;
 	s->session->writeperm = user->writeperm;
 	s->session->writetimeout = user->writetimeout;
+	/* HTTP sessions have no alert pipe to disconnect them through, so no cap. */
+	ast_mutex_lock(&s->session->pending_events_lock);
+	s->session->max_pending_events = s->session->managerid ? 0 : user->maxpendingevents;
+	ast_mutex_unlock(&s->session->pending_events_lock);
 	if (user->chanvars) {
 		s->session->chanvars = ast_variables_dup(user->chanvars);
 	}
@@ -3153,7 +3242,7 @@ static int action_waitevent_tcp(struct mansession *s, const struct message *m, c
 		/* If the alert pipe has data that means there are events waiting */
 		if (pfds[1].revents) {
 			/* If the session has been kicked go no further */
-			if (s->session->kicked) {
+			if (s->session->kicked || pending_events_overflowed(s->session)) {
 				ast_debug(1, "Manager session has been kicked\n");
 				return -1;
 			}
@@ -3170,11 +3259,7 @@ static int action_waitevent_tcp(struct mansession *s, const struct message *m, c
 
 	ast_debug(1, "Finished waiting for an event!\n");
 
-	/* To reduce contention we lock only long enough to steal the events */
-	ast_mutex_lock(&s->session->pending_events_lock);
-	events_count = AST_VECTOR_SIZE(&s->session->pending_events);
-	events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
-	ast_mutex_unlock(&s->session->pending_events_lock);
+	events = pending_events_steal(s->session, &events_count);
 
 	ao2_lock(s->session);
 	astman_send_response(s, m, "Success", "Waiting for Event completed.");
@@ -3275,11 +3360,7 @@ static int action_waitevent_http(struct mansession *s, const struct message *m, 
 		s->session->http_thread = AST_PTHREADT_NULL;
 		ast_mutex_unlock(&s->session->http_thread_lock);
 
-		/* To reduce contention we lock only long enough to steal the events */
-		ast_mutex_lock(&s->session->pending_events_lock);
-		events_count = AST_VECTOR_SIZE(&s->session->pending_events);
-		events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
-		ast_mutex_unlock(&s->session->pending_events_lock);
+		events = pending_events_steal(s->session, &events_count);
 
 		ao2_lock(s->session);
 		astman_send_response(s, m, "Success", "Waiting for Event completed.");
@@ -6474,11 +6555,7 @@ static int process_events(struct mansession *s)
 		return 0;
 	}
 
-	/* To reduce contention we lock only long enough to steal the events */
-	ast_mutex_lock(&s->session->pending_events_lock);
-	events_count = AST_VECTOR_SIZE(&s->session->pending_events);
-	events = AST_VECTOR_STEAL_ELEMENTS(&s->session->pending_events);
-	ast_mutex_unlock(&s->session->pending_events_lock);
+	events = pending_events_steal(s->session, &events_count);
 
 	for (i = 0; i < events_count; i++) {
 		struct eventqent *eqe = events[i];
@@ -7288,7 +7365,7 @@ static int get_input(struct mansession *s, struct pollfd *pfds, char *output)
 
 		if (pfds[1].revents) {
 			/* There are pending events to send, or this session has been kicked */
-			if (s->session->kicked) {
+			if (s->session->kicked || pending_events_overflowed(s->session)) {
 				ast_debug(1, "Manager session has been kicked\n");
 				return -1;
 			}
@@ -7490,7 +7567,8 @@ static void *session_do(void *data)
 
 	astman_append(&s, "Asterisk Call Manager/%s\r\n", AMI_VERSION);	/* welcome prompt */
 	for (;;) {
-		if ((res = do_message(&s)) < 0 || s.write_error || session->kicked) {
+		if ((res = do_message(&s)) < 0 || s.write_error || session->kicked
+			|| pending_events_overflowed(session)) {
 			break;
 		}
 		if (session->authenticated) {
@@ -7500,7 +7578,9 @@ static void *session_do(void *data)
 	/* session is over, explain why and terminate */
 	if (session->authenticated) {
 		if (manager_displayconnects(session)) {
-			ast_verb(2, "Manager '%s' %s from %s\n", session->username, session->kicked ? "kicked" : "logged off", ast_sockaddr_stringify_addr(&session->addr));
+			ast_verb(2, "Manager '%s' %s from %s\n", session->username,
+				session->kicked ? "kicked" : pending_events_overflowed(session) ? "disconnected (maxpendingevents)" : "logged off",
+				ast_sockaddr_stringify_addr(&session->addr));
 		}
 	} else {
 		ast_atomic_fetchadd_int(&unauth_sessions, -1);
@@ -7716,10 +7796,17 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 			if (category == EVENT_FLAG_SHUTDOWN ||
 				(session->send_events & category) == category) {
 				ast_mutex_lock(&session->pending_events_lock);
-				if (!AST_VECTOR_APPEND(&session->pending_events, ao2_bump(event))) {
-					if (AST_VECTOR_SIZE(&session->pending_events) == 1) {
+				if (session->pending_events_overflow) {
+					/* Over its maxpendingevents cap and on its way out: stop growing its queue. */
+				} else if (!AST_VECTOR_APPEND(&session->pending_events, ao2_bump(event))) {
+					size_t depth = AST_VECTOR_SIZE(&session->pending_events);
+
+					if (depth == 1) {
 						/* If this is the first event, wake up the session */
 						session_notify(session);
+					}
+					if (session->max_pending_events) {
+						pending_events_check_cap(session, depth);
 					}
 				} else {
 					ao2_ref(event, -1);
@@ -9261,6 +9348,7 @@ static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, stru
 	ast_cli(a->fd, FORMAT, "TLS Cipher:", ami_tls_cfg.cipher);
 	ast_cli(a->fd, FORMAT, "Allow multiple login:", AST_CLI_YESNO(allowmultiplelogin));
 	ast_cli(a->fd, FORMAT, "Display connects:", AST_CLI_YESNO(displayconnects));
+	ast_cli(a->fd, FORMAT2, "Max pending events:", (int) maxpendingevents);
 	ast_cli(a->fd, FORMAT, "Timestamp events:", AST_CLI_YESNO(timestampevents));
 	ast_cli(a->fd, FORMAT3, "Channel vars:", S_OR(manager_channelvars, ""));
 	ast_cli(a->fd, FORMAT3, "Disabled events:", S_OR(manager_disabledevents, ""));
@@ -9749,6 +9837,7 @@ static void manager_set_defaults(void)
 	authtimeout = 30;
 	authlimit = 50;
 	manager_debug = 0;		/* Debug disabled by default */
+	maxpendingevents = 0;		/* No cap on pending events by default */
 
 	/* default values */
 	ast_copy_string(global_realm, S_OR(ast_config_AST_SYSTEM_NAME, DEFAULT_REALM),
@@ -9938,6 +10027,11 @@ static int __init_manager(int reload, int by_external_config)
 			allowmultiplelogin = ast_true(val);
 		} else if (!strcasecmp(var->name, "displayconnects")) {
 			displayconnects = ast_true(val);
+		} else if (!strcasecmp(var->name, "maxpendingevents")) {
+			if (ast_parse_arg(val, PARSE_UINT32, &maxpendingevents)) {
+				ast_log(LOG_WARNING, "Invalid maxpendingevents value '%s', using 0 (no cap)\n", val);
+				maxpendingevents = 0;
+			}
 		} else if (!strcasecmp(var->name, "timestampevents")) {
 			timestampevents = ast_true(val);
 		} else if (!strcasecmp(var->name, "debug")) {
@@ -10042,6 +10136,8 @@ static int __init_manager(int reload, int by_external_config)
 					user->allowmultiplelogin = allowmultiplelogin;
 					user->writetimeout = 100;
 				}
+				/* users.conf users take the manager.conf [general] cap */
+				user->maxpendingevents = maxpendingevents;
 
 				if (!user_secret) {
 					user_secret = ast_variable_retrieve(ucfg, "general", "secret");
@@ -10133,6 +10229,8 @@ static int __init_manager(int reload, int by_external_config)
 
 		/* Make sure we keep this user and don't destroy it during cleanup */
 		user->keep = 1;
+		/* Default maxpendingevents from [general], also on reload */
+		user->maxpendingevents = maxpendingevents;
 		oldacl = user->acl;
 		user->acl = NULL;
 		ast_variables_destroy(user->chanvars);
@@ -10167,6 +10265,11 @@ static int __init_manager(int reload, int by_external_config)
 					ast_log(LOG_WARNING, "Invalid writetimeout value '%s' at line %d\n", var->value, var->lineno);
 				} else {
 					user->writetimeout = value;
+				}
+			} else if (!strcasecmp(var->name, "maxpendingevents")) {
+				if (ast_parse_arg(var->value, PARSE_UINT32, &user->maxpendingevents)) {
+					ast_log(LOG_WARNING, "Invalid maxpendingevents value '%s' at line %d\n", var->value, var->lineno);
+					user->maxpendingevents = maxpendingevents;
 				}
 			} else if (!strcasecmp(var->name, "setvar")) {
 				struct ast_variable *tmpvar;

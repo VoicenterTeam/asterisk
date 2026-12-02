@@ -43,6 +43,18 @@ bindaddr = 0.0.0.0
 ;
 ;displayconnects = yes
 ;
+; Cap on the number of events queued for one TCP session and not yet sent
+; (Voicenter patch VC-08). A session's queue only grows while its client
+; reads slower than events arrive, or while its session thread is busy;
+; nothing else bounds it. At half the cap Asterisk logs a WARNING once (again
+; after the client catches up). At the cap it disconnects the session, like
+; "manager kick session", rather than dropping events silently: the client
+; reconnects and resyncs (CoreShowChannels, QueueStatus). 0 means no cap.
+; Can be overridden per user. HTTP (mxml/rawman) sessions are never capped.
+; "manager show connected" shows each session's current queue (Queued).
+;
+;maxpendingevents = 0
+;
 ; Add a Unix epoch timestamp to events (not action responses)
 ;
 ;timestampevents = yes
@@ -289,6 +301,10 @@ Both Legacy and Advanced filter entries are processed as follows:
 ; from being disconnected (value is in milliseconds)
 ;
 ; writetimeout = 100
+;
+; Per user override of the [general] maxpendingevents cap (0 = no cap).
+;
+;maxpendingevents = 0
 ;
 ;displayconnects = yes	; Display on CLI user login/logoff
 ;
