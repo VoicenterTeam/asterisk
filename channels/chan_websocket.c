@@ -1993,7 +1993,15 @@ static void incoming_ws_established_cb(struct ast_websocket *ast_ws_session,
 		return;
 	}
 
-	instance = ao2_weakproxy_find(instances, connection_id, OBJ_SEARCH_KEY | OBJ_NOLOCK, "");
+	/*
+	 * No OBJ_NOLOCK: we do not hold the instances lock. With OBJ_NOLOCK,
+	 * __ao2_weakproxy_find() samples whatever lock state another thread
+	 * left on the container and restores it on exit, so it can unlock a
+	 * read lock this thread never took and return holding the write lock.
+	 * Nothing releases that lock, and every websocket_new() and instance
+	 * unlink then blocks on it forever.
+	 */
+	instance = ao2_weakproxy_find(instances, connection_id, OBJ_SEARCH_KEY, "");
 	if (!instance) {
 		/*
 		 * This also can't really happen because websocket_http_callback won't
@@ -2057,7 +2065,8 @@ static int incoming_ws_http_callback(struct ast_tcptls_session_instance *ser,
 	 * only the path components after that in the 'uri' parameter.
 	 * This should leave only the connection id without a leading '/'.
 	 */
-	instance = ao2_weakproxy_find(instances, uri, OBJ_SEARCH_KEY | OBJ_NOLOCK, "");
+	/* No OBJ_NOLOCK: we do not hold the instances lock (see incoming_ws_established_cb). */
+	instance = ao2_weakproxy_find(instances, uri, OBJ_SEARCH_KEY, "");
 	if (!instance) {
 		ast_log(LOG_WARNING, "%s: WebSocket instance not found\n", uri);
 		ast_http_error(ser, 404, "Not found", "WebSocket instance not found");
