@@ -1965,6 +1965,7 @@ static void incoming_ws_established_cb(struct ast_websocket *ast_ws_session,
 	struct ast_variable *v;
 	const char *connection_id = NULL;
 	struct websocket_pvt *instance = NULL;
+	struct ast_channel *chan;
 	struct webchan_conf_global *global_cfg = ast_sorcery_retrieve_by_id(sorcery, "global", "global");
 	int global_write_timeout = global_cfg ? global_cfg->write_timeout : AST_DEFAULT_WEBSOCKET_WRITE_TIMEOUT;
 
@@ -2013,11 +2014,62 @@ static void incoming_ws_established_cb(struct ast_websocket *ast_ws_session,
 		ast_websocket_close(ast_ws_session, AST_WEBSOCKET_STATUS_INTERNAL_ERROR);
 		return;
 	}
+
+	/*
+	 * Bind the session and hand it to the channel under the channel lock.
+	 *
+	 * This callback runs on the HTTP server thread. Every other user of
+	 * instance->websocket runs on the thread that owns the channel (read,
+	 * write, DTMF, call), and webchan_hangup() runs there too, under the
+	 * channel lock (ast_hangup()). It closes the session, drops its
+	 * reference and sets instance->websocket to NULL. Without the channel
+	 * lock here, a hangup between the bind below and the end of
+	 * websocket_handoff_to_channel() pulls the session out from under the
+	 * setsockopt(), ast_channel_set_fd() and MEDIA_START write: a NULL or
+	 * freed session dereference.
+	 *
+	 * The instance holds a channel reference (webchan_request()), so the
+	 * channel cannot go away while we hold the instance.
+	 */
+	chan = instance->channel;
+	if (!chan) {
+		ast_log(LOG_WARNING, "%s: WebSocket instance has no channel, closing the new connection\n",
+			connection_id);
+		ast_websocket_close(ast_ws_session, AST_WEBSOCKET_STATUS_INTERNAL_ERROR);
+		ao2_cleanup(instance);
+		return;
+	}
+
+	ast_channel_lock(chan);
+	if (ast_channel_tech_pvt(chan) != instance || ast_check_hangup(chan)) {
+		/* Hung up (or hanging up) before the client connected. */
+		ast_channel_unlock(chan);
+		ast_log(LOG_WARNING, "%s: Channel %s is hung up, closing the new connection\n",
+			connection_id, ast_channel_name(chan));
+		ast_websocket_close(ast_ws_session, AST_WEBSOCKET_STATUS_GOING_AWAY);
+		ao2_cleanup(instance);
+		return;
+	}
+	if (instance->websocket) {
+		/*
+		 * incoming_ws_http_callback() refuses a second connection for this
+		 * id, but two upgrades can both pass that check before either gets
+		 * here. Only the first one to get the channel lock binds.
+		 */
+		ast_channel_unlock(chan);
+		ast_log(LOG_WARNING, "%s: Websocket already connected, closing the new connection\n",
+			connection_id);
+		ast_websocket_close(ast_ws_session, AST_WEBSOCKET_STATUS_POLICY_VIOLATION);
+		ao2_cleanup(instance);
+		return;
+	}
+
 	instance->websocket = ao2_bump(ast_ws_session);
 
 	ast_websocket_set_timeout(instance->websocket, global_write_timeout);
 
 	websocket_handoff_to_channel(instance);
+	ast_channel_unlock(chan);
 	ao2_cleanup(instance);
 	/*
 	 * The instance is the channel's responsibility now.
@@ -2075,6 +2127,8 @@ static int incoming_ws_http_callback(struct ast_tcptls_session_instance *ser,
 
 	/*
 	 * We don't allow additional connections using the same connection id.
+	 * This is an early answer only; incoming_ws_established_cb() makes the
+	 * binding check under the channel lock.
 	 */
 	if (instance->websocket) {
 		ast_log(LOG_WARNING, "%s: Websocket already connected for channel '%s'\n",
