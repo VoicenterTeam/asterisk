@@ -745,24 +745,28 @@ static int app_control_set_channel_var(struct stasis_app_control *control,
 	struct ast_channel *chan, void *data)
 {
 	struct chanvar *var = data;
+	int res = 0;
 	/*
-	 * Save the current inhibit state then enable it.
+	 * Inhibit dangerous functions for this ARI set only. This runs on the
+	 * channel's own PBX thread, so the thread's original state must come
+	 * back on every path: if it stayed inhibited, every DB(), DB_DELETE(),
+	 * SHELL(), CURL()... the dialplan runs after the channel leaves Stasis()
+	 * would be blocked as well.
 	 */
 	int inhibited = ast_thread_inhibit_escalations_swap(1);
 
 	if (ast_channel_set_ari_var_reportable(control->channel, var->name, var->report_events)) {
-		return -1;
+		res = -1;
+	} else {
+		pbx_builtin_setvar_helper(control->channel, var->name, var->value);
 	}
 
-	pbx_builtin_setvar_helper(control->channel, var->name, var->value);
-	/*
-	 * Re-enable it if it was originally enabled.
-	 */
-	if (inhibited > 0) {
-		ast_thread_inhibit_escalations();
+	/* Restore the original state (0 or 1). -1 means the swap itself failed. */
+	if (inhibited >= 0) {
+		ast_thread_inhibit_escalations_swap(inhibited);
 	}
 
-	return 0;
+	return res;
 }
 
 int stasis_app_control_set_channel_var(struct stasis_app_control *control, const char *variable, const char *value)
