@@ -1241,6 +1241,11 @@ static struct ast_manager_event_blob *varset_to_ami(struct stasis_message *msg)
 	char *value;
 	struct ast_manager_event_blob *ev;
 
+	/* A disabled VarSet skips the escape, the channel state string and the blob */
+	if (ast_manager_event_is_disabled("VarSet")) {
+		return NULL;
+	}
+
 	value = ast_escape_c_alloc(ast_json_string_get(ast_json_object_get(obj->blob,
 		"value")));
 	if (!value) {

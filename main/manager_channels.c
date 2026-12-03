@@ -719,6 +719,15 @@ static struct ast_manager_event_blob *channel_newexten(
 		return NULL;
 	}
 
+	/*
+	 * Skip a disabled Newexten here: returning an event would make
+	 * channel_snapshot_update() build the channel state string (every
+	 * channelvars entry, escaped) once per dialplan step.
+	 */
+	if (ast_manager_event_is_disabled("Newexten")) {
+		return NULL;
+	}
+
 	/* DEPRECATED: Extension field deprecated in 12; remove in 14 */
 	return ast_manager_event_blob_create(
 		EVENT_FLAG_DIALPLAN, "Newexten",
@@ -1158,12 +1167,6 @@ static void channel_hangup_handler_cb(void *data, struct stasis_subscription *su
 	const char *handler = ast_json_string_get(ast_json_object_get(payload->blob, "handler"));
 	const char *event;
 
-	channel_event_string = ast_manager_build_channel_state_string(payload->snapshot);
-
-	if (!channel_event_string) {
-		return;
-	}
-
 	if (!strcmp(action, "run")) {
 		event = "HangupHandlerRun";
 	} else if (!strcmp(action, "pop")) {
@@ -1173,6 +1176,18 @@ static void channel_hangup_handler_cb(void *data, struct stasis_subscription *su
 	} else {
 		return;
 	}
+
+	/* Pick the name first so a disabled event skips the channel state string */
+	if (ast_manager_event_is_disabled(event)) {
+		return;
+	}
+
+	channel_event_string = ast_manager_build_channel_state_string(payload->snapshot);
+
+	if (!channel_event_string) {
+		return;
+	}
+
 	manager_event(EVENT_FLAG_DIALPLAN, event,
 		"%s"
 		"Handler: %s\r\n",

@@ -164,7 +164,15 @@ static int manager_debug = 0;	/*!< enable some debugging code in the manager */
 static int authtimeout;
 static int authlimit;
 static char *manager_channelvars;
+/*!
+ * \brief manager.conf [general] disabledevents
+ *
+ * Read on every event producer's path (see ast_manager_event_is_disabled())
+ * and replaced on reload, so the pointer is only touched under
+ * disabledevents_lock.
+ */
 static char *manager_disabledevents;
+AST_RWLOCK_DEFINE_STATIC(disabledevents_lock);
 
 #define DEFAULT_REALM		"asterisk"
 static char global_realm[MAXHOSTNAMELEN];	/*!< Default realm */
@@ -697,6 +705,46 @@ void ast_manager_unregister_hook(struct manager_custom_hook *hook)
 int ast_manager_check_enabled(void)
 {
 	return manager_enabled;
+}
+
+int ast_manager_event_is_disabled(const char *event_name)
+{
+	int disabled = 0;
+
+	if (ast_strlen_zero(event_name)) {
+		return 0;
+	}
+
+	ast_rwlock_rdlock(&disabledevents_lock);
+	if (!ast_strlen_zero(manager_disabledevents)
+		&& ast_in_delimited_string(event_name, manager_disabledevents, ',')) {
+		disabled = 1;
+	}
+	ast_rwlock_unlock(&disabledevents_lock);
+
+	return disabled;
+}
+
+/*!
+ * \internal
+ * \brief Replace the disabledevents list.
+ *
+ * \param value New comma separated list, or NULL/empty to disable nothing.
+ *
+ * The old string is freed only after the swap, outside the lock, so a reader
+ * never sees freed memory.
+ */
+static void set_disabledevents(const char *value)
+{
+	char *new_value = ast_strlen_zero(value) ? NULL : ast_strdup(value);
+	char *old_value;
+
+	ast_rwlock_wrlock(&disabledevents_lock);
+	old_value = manager_disabledevents;
+	manager_disabledevents = new_value;
+	ast_rwlock_unlock(&disabledevents_lock);
+
+	ast_free(old_value);
 }
 
 int ast_webmanager_check_enabled(void)
@@ -7728,12 +7776,11 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 	const char *cat_str;
 	int i;
 
-	if (!ast_strlen_zero(manager_disabledevents)) {
-		if (ast_in_delimited_string(event_name, manager_disabledevents, ',')) {
-			ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event_name);
-			/* Event is globally disabled */
-			return -1;
-		}
+	/* Backstop for producers that do not check ast_manager_event_is_disabled() themselves */
+	if (ast_manager_event_is_disabled(event_name)) {
+		ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event_name);
+		/* Event is globally disabled */
+		return -1;
 	}
 
 	event = eventqent_alloc(event_name, category);
@@ -9319,6 +9366,8 @@ static struct ast_tcptls_session_args amis_desc = {
 /*! \brief CLI command manager show settings */
 static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
+	char *disabledevents;
+
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "manager show settings";
@@ -9351,7 +9400,12 @@ static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, stru
 	ast_cli(a->fd, FORMAT2, "Max pending events:", (int) maxpendingevents);
 	ast_cli(a->fd, FORMAT, "Timestamp events:", AST_CLI_YESNO(timestampevents));
 	ast_cli(a->fd, FORMAT3, "Channel vars:", S_OR(manager_channelvars, ""));
-	ast_cli(a->fd, FORMAT3, "Disabled events:", S_OR(manager_disabledevents, ""));
+	/* Copy under the lock: ast_cli() can block on a slow console, and a writer
+	 * waiting behind it would stall every event producer. */
+	ast_rwlock_rdlock(&disabledevents_lock);
+	disabledevents = ast_strdupa(S_OR(manager_disabledevents, ""));
+	ast_rwlock_unlock(&disabledevents_lock);
+	ast_cli(a->fd, FORMAT3, "Disabled events:", disabledevents);
 	ast_cli(a->fd, FORMAT, "Debug:", AST_CLI_YESNO(manager_debug));
 #undef FORMAT
 #undef FORMAT2
@@ -9618,8 +9672,7 @@ static void load_channelvars(struct ast_variable *var)
  */
 static void load_disabledevents(struct ast_variable *var)
 {
-	ast_free(manager_disabledevents);
-	manager_disabledevents = ast_strdup(var->value);
+	set_disabledevents(var->value);
 }
 
 /*!
@@ -9743,7 +9796,7 @@ static void manager_shutdown(void)
 	acl_change_stasis_unsubscribe();
 
 	ast_free(manager_channelvars);
-	ast_free(manager_disabledevents);
+	set_disabledevents(NULL);
 }
 
 
@@ -9873,6 +9926,7 @@ static int __init_manager(int reload, int by_external_config)
 	struct ast_sockaddr amis_desc_local_address_tmp;
 	int tls_was_enabled = 0;
 	int acl_subscription_flag = 0;
+	int disabledevents_set = 0;
 
 	if (!reload) {
 		struct ao2_container *sessions;
@@ -10058,10 +10112,20 @@ static int __init_manager(int reload, int by_external_config)
 			load_channelvars(var);
 		} else if (!strcasecmp(var->name, "disabledevents")) {
 			load_disabledevents(var);
+			disabledevents_set = 1;
 		} else {
 			ast_log(LOG_NOTICE, "Invalid keyword <%s> = <%s> in manager.conf [general]\n",
 				var->name, val);
 		}
+	}
+
+	/*
+	 * A reload without a disabledevents line clears the list. Doing it here,
+	 * after the [general] loop, rather than in manager_set_defaults() keeps a
+	 * reload from briefly enabling every event when the line is still set.
+	 */
+	if (!disabledevents_set) {
+		set_disabledevents(NULL);
 	}
 
 	if (manager_enabled && !subscribed) {

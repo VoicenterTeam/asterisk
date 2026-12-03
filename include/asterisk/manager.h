@@ -122,6 +122,20 @@ struct manager_custom_hook {
 /*! \brief Check if AMI is enabled */
 int ast_manager_check_enabled(void);
 
+/*!
+ * \brief Check if an AMI event is listed in manager.conf [general] disabledevents
+ *
+ * Event producers can call this before building an event's payload (the
+ * channel state string, escaped values, the event blob), so a disabled
+ * event costs nothing beyond this lookup.
+ *
+ * \param event_name Event name, compared case-sensitively
+ *
+ * \retval 1 the event is disabled
+ * \retval 0 the event is not disabled (or event_name is empty)
+ */
+int ast_manager_event_is_disabled(const char *event_name);
+
 /*! \brief Check if AMI/HTTP is enabled */
 int ast_webmanager_check_enabled(void);
 

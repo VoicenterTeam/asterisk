@@ -1584,6 +1584,11 @@ static struct ast_manager_event_blob *agi_channel_to_ami(const char *type, struc
 	RAII_VAR(struct ast_str *, channel_string, NULL, ast_free);
 	RAII_VAR(struct ast_str *, event_string, NULL, ast_free);
 
+	/* type is the AMI event name (AGIExecStart, AGIExecEnd, AsyncAGI*) */
+	if (ast_manager_event_is_disabled(type)) {
+		return NULL;
+	}
+
 	channel_string = ast_manager_build_channel_state_string(obj->snapshot);
 	event_string = ast_manager_str_from_json_object(obj->blob, NULL);
 	if (!channel_string || !event_string) {

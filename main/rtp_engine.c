@@ -3581,12 +3581,20 @@ static struct ast_manager_event_blob *rtcp_report_to_ami(struct stasis_message *
 {
 	struct rtcp_message_payload *payload = stasis_message_data(msg);
 	RAII_VAR(struct ast_str *, channel_string, NULL, ast_free);
-	RAII_VAR(struct ast_str *, packet_string, ast_str_create(512), ast_free);
+	RAII_VAR(struct ast_str *, packet_string, NULL, ast_free);
 	unsigned int ssrc = payload->report->ssrc;
 	unsigned int type = payload->report->type;
 	unsigned int report_count = payload->report->reception_report_count;
+	const char *event_name = stasis_message_type(msg) == ast_rtp_rtcp_received_type() ?
+		"RTCPReceived" : "RTCPSent";
 	int i;
 
+	/* A disabled RTCP event skips the buffers and the channel state string */
+	if (ast_manager_event_is_disabled(event_name)) {
+		return NULL;
+	}
+
+	packet_string = ast_str_create(512);
 	if (!packet_string) {
 		return NULL;
 	}
@@ -3665,7 +3673,7 @@ static struct ast_manager_event_blob *rtcp_report_to_ami(struct stasis_message *
 	}
 
 	return ast_manager_event_blob_create(EVENT_FLAG_REPORTING,
-		stasis_message_type(msg) == ast_rtp_rtcp_received_type() ? "RTCPReceived" : "RTCPSent",
+		event_name,
 		"%s%s",
 		AS_OR(channel_string, ""),
 		ast_str_buffer(packet_string));
