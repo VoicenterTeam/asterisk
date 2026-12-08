@@ -29130,6 +29130,36 @@ static int handle_request_register(struct sip_pvt *p, struct sip_request *req, s
 	return res;
 }
 
+/*! \brief Tags of an in-dialog request whose Call-ID matched no dialog */
+struct live_dialog_by_tags_args {
+	const struct sip_pvt *self;   /*!< The fresh pvt allocated for the request */
+	const char *totag;            /*!< Request To-tag = our tag */
+	const char *fromtag;          /*!< Request From-tag = their tag */
+};
+
+/*!
+ * \brief ao2 callback: a live call whose tags are the request's, under any Call-ID
+ *
+ * Called with another pvt locked (the caller's fresh one), so the dialogs
+ * here are read without their own lock: the container holds a reference, and
+ * string-field storage is not freed before the pvt is destroyed. A stale read
+ * can only give a 481 (VC-02) or a 200 for a call that has just ended (stock).
+ */
+static int live_dialog_by_tags_cb(void *obj, void *arg, void *data, int flags)
+{
+	struct sip_pvt *dialog = obj;
+	const struct live_dialog_by_tags_args *args = data;
+
+	if (dialog == args->self || !dialog->owner
+		|| dialog->alreadygone || dialog->needdestroy) {
+		return 0;
+	}
+	if (strcmp(dialog->tag, args->totag) || strcmp(dialog->theirtag, args->fromtag)) {
+		return 0;
+	}
+	return CMP_MATCH | CMP_STOP;
+}
+
 /*!
  * \brief Handle incoming SIP requests (methods)
  * \note
@@ -29347,7 +29377,33 @@ static int handle_incoming(struct sip_pvt *p, struct sip_request *req, struct as
 		char totag[128];
 
 		if (gettag(req, "To", totag, sizeof(totag))) {
-			transmit_response(p, "481 Call/Transaction Does Not Exist", req);
+			/* A proxy that rewrites the Call-ID can ping a live call under
+			 * another Call-ID: OpenSIPS topology_hiding sends a TM
+			 * retransmission of a dialog ping with the unmasked Call-ID.
+			 * When a live call has this To-tag (ours) and From-tag (theirs),
+			 * answer the way that call would (200), not 481, or the proxy
+			 * tears the call down.
+			 */
+			char fromtag[128];
+			struct live_dialog_by_tags_args args = {
+				.self = p,
+				.totag = totag,
+				.fromtag = fromtag,
+			};
+			struct sip_pvt *live = NULL;
+
+			if (gettag(req, "From", fromtag, sizeof(fromtag))) {
+				live = ao2_t_callback_data(dialogs, 0, live_dialog_by_tags_cb, NULL, &args,
+					"find a live dialog by tags for an OPTIONS with an unknown Call-ID");
+			}
+			if (live) {
+				ast_log(LOG_NOTICE, "OPTIONS for unknown Call-ID '%s' matches live dialog '%s' by tags (to=%s from=%s): 200 OK\n",
+					p->callid, live->callid, totag, fromtag);
+				ao2_t_ref(live, -1, "drop the live dialog found by tags");
+				transmit_response_with_allow(p, "200 OK", req, 0);
+			} else {
+				transmit_response(p, "481 Call/Transaction Does Not Exist", req);
+			}
 			sip_scheddestroy(p, DEFAULT_TRANS_TIMEOUT);
 			return res;
 		}
