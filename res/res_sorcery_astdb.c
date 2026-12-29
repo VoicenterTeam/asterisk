@@ -221,10 +221,14 @@ static void sorcery_astdb_retrieve_multiple(const struct ast_sorcery *sorcery, v
 
 /*!
  * \internal
- * \brief Convert regex prefix pattern to astDB prefix pattern if possible.
+ * \brief Convert a regex that names one object ("^literal$") to its astDB key.
  *
- * \param tree astDB prefix pattern buffer to fill.
+ * \param tree Buffer for the key.  Empty when the regex can match more than one key,
+ * and the whole family has to be read.
  * \param regex Extended regular expression with the start anchor character '^'.
+ *
+ * \note ast_db_gettree() has no wildcards, so a mere prefix ("^literal") cannot be
+ * passed on.  The family is read through the index, and the regex filters it.
  *
  * \note Since this is a helper function, the tree buffer is
  * assumed to always be large enough.
@@ -232,7 +236,7 @@ static void sorcery_astdb_retrieve_multiple(const struct ast_sorcery *sorcery, v
  * \retval 0 on success.
  * \retval -1 on error.  regex is invalid.
  */
-static int make_astdb_prefix_pattern(char *tree, const char *regex)
+static int make_astdb_key(char *tree, const char *regex)
 {
 	const char *src;
 	char *dst;
@@ -252,26 +256,12 @@ static int make_astdb_prefix_pattern(char *tree, const char *regex)
 				return 0;
 			}
 		} else if (strchr(".?*+{[(|", *src)) {
-			/*
-			 * The regex is not a simple prefix pattern.
-			 *
-			 * XXX With more logic, it is possible to simply
-			 * use the current prefix pattern.  The last character
-			 * needs to be removed if possible when the current regex
-			 * token is "?*{".  Also the rest of the regex pattern
-			 * would need to be checked for subgroup/alternation.
-			 * Subgroup/alternation is too complex for a simple prefix
-			 * match.
-			 */
-			dst = tree;
+			/* The regex is not a literal. */
 			break;
 		}
 		*dst++ = *src;
 	}
-	if (dst != tree) {
-		*dst++ = '%';
-	}
-	*dst = '\0';
+	*tree = '\0';
 	return 0;
 }
 
@@ -288,11 +278,11 @@ static void sorcery_astdb_retrieve_regex(const struct ast_sorcery *sorcery, void
 
 	if (regex[0] == '^') {
 		/*
-		 * For performance reasons, try to create an astDB prefix
-		 * pattern from the regex to reduce the number of entries
-		 * retrieved from astDB for regex to then match.
+		 * For performance reasons, try to get the astDB key from the
+		 * regex to reduce the number of entries retrieved from astDB
+		 * for regex to then match.
 		 */
-		if (make_astdb_prefix_pattern(tree, regex)) {
+		if (make_astdb_key(tree, regex)) {
 			return;
 		}
 	} else {
