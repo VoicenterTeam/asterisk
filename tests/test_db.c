@@ -204,6 +204,75 @@ AST_TEST_DEFINE(gettree_deltree)
 	return res;
 }
 
+AST_TEST_DEFINE(tree_neighbors)
+{
+	int res = AST_TEST_PASS;
+	/* The tree is astdbtest/a_b. Only the first three keys are in it. */
+	const char *keys[] = {
+		"a_b", "a_b/one", "a_b/one/two",
+		"a_bc", "a_b0", "a_b.x", "a_b-1/one", "aXb/one", "A_B/one", "a", "a/b",
+	};
+	const size_t in_tree = 3;
+	size_t x;
+	struct ast_db_entry *dbes, *cur;
+	int num_deleted;
+	char buf[16];
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "tree_neighbors";
+		info->category = "/main/astdb/";
+		info->summary = "ast_db_(gettree|deltree) match only the tree";
+		info->description =
+			"Ensures that gettree and deltree leave alone keys that only look like the tree: "
+			"a longer name, another case, or any character where the tree has '_'";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	for (x = 0; x < ARRAY_LEN(keys); x++) {
+		if (ast_db_put("astdbtest", keys[x], "v")) {
+			ast_test_status_update(test, "Failed to put %s\n", keys[x]);
+			res = AST_TEST_FAIL;
+		}
+	}
+
+	dbes = ast_db_gettree("astdbtest", "a_b");
+	for (cur = dbes, x = 0; cur; cur = cur->next, x++) {
+		if (x >= in_tree || strcmp(cur->key + strlen("/astdbtest/"), keys[x])) {
+			ast_test_status_update(test, "gettree returned %s at %zu\n", cur->key, x);
+			res = AST_TEST_FAIL;
+		}
+	}
+	ast_db_freetree(dbes);
+	if (x != in_tree) {
+		ast_test_status_update(test, "gettree returned %zu entries when we expected %zu\n", x, in_tree);
+		res = AST_TEST_FAIL;
+	}
+
+	if ((num_deleted = ast_db_deltree("astdbtest", "a_b")) != in_tree) {
+		ast_test_status_update(test, "deltree deleted %d entries when we expected %zu\n", num_deleted, in_tree);
+		res = AST_TEST_FAIL;
+	}
+	for (x = 0; x < ARRAY_LEN(keys); x++) {
+		int found = !ast_db_get("astdbtest", keys[x], buf, sizeof(buf));
+
+		if (found != (x >= in_tree)) {
+			ast_test_status_update(test, "%s is %s after deltree\n", keys[x], found ? "still there" : "gone");
+			res = AST_TEST_FAIL;
+		}
+	}
+
+	if ((num_deleted = ast_db_deltree("astdbtest", NULL)) != ARRAY_LEN(keys) - in_tree) {
+		ast_test_status_update(test, "deltree of the family deleted %d entries when we expected %zu\n",
+			num_deleted, ARRAY_LEN(keys) - in_tree);
+		res = AST_TEST_FAIL;
+	}
+
+	return res;
+}
+
 AST_TEST_DEFINE(perftest)
 {
 	int res = AST_TEST_PASS;
@@ -303,6 +372,7 @@ static int unload_module(void)
 {
 	AST_TEST_UNREGISTER(put_get_del);
 	AST_TEST_UNREGISTER(gettree_deltree);
+	AST_TEST_UNREGISTER(tree_neighbors);
 	AST_TEST_UNREGISTER(perftest);
 	AST_TEST_UNREGISTER(put_get_long);
 	return 0;
@@ -312,6 +382,7 @@ static int load_module(void)
 {
 	AST_TEST_REGISTER(put_get_del);
 	AST_TEST_REGISTER(gettree_deltree);
+	AST_TEST_REGISTER(tree_neighbors);
 	AST_TEST_REGISTER(perftest);
 	AST_TEST_REGISTER(put_get_long);
 	return AST_MODULE_LOAD_SUCCESS;
